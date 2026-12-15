@@ -6,44 +6,19 @@
 #include <systemfonts-ft.h>
 #include <vector>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 
-
-// hb_blob_create_from_file() only exists since HarfBuzz 1.7.7 (e.g. RHEL/Rocky
-// Linux 8 ship 1.7.5). For older versions read the file into memory ourselves
-// and hand ownership of the buffer to the blob. Returns NULL on failure.
-#if !HB_VERSION_ATLEAST(1, 7, 7)
-static hb_blob_t* ts_hb_blob_create_from_file(const char* path) {
-  FILE* f = std::fopen(path, "rb");
-  if (!f) return NULL;
-  if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return NULL; }
-  long len = std::ftell(f);
-  if (len <= 0 || std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return NULL; }
-  char* data = static_cast<char*>(std::malloc(len));
-  if (!data) { std::fclose(f); return NULL; }
-  size_t n = std::fread(data, 1, len, f);
-  std::fclose(f);
-  if (n != static_cast<size_t>(len)) { std::free(data); return NULL; }
-  return hb_blob_create(data, static_cast<unsigned int>(len),
-                        HB_MEMORY_MODE_WRITABLE, data, std::free);
-}
-#endif
 
 // Helper to load font and create HarfBuzz font object
 // Uses HarfBuzz blob API directly for MATH table access
 static hb_font_t* load_math_font(const char* font_path, int index, double size, double res) {
   // Load font directly through HarfBuzz (not FreeType) for proper MATH table access
+#if HB_VERSION_ATLEAST(1, 7, 7)
   // hb_blob_create_from_file_or_fail requires HarfBuzz 2.8.2; older versions
   // (e.g. rtools40 winlibs) return the empty blob on failure instead of NULL
-  // hb_blob_create_from_file was added in 1.7.7; before that we read the file
-  // manually (see ts_hb_blob_create_from_file above)
 #if HB_VERSION_ATLEAST(2, 8, 2)
   hb_blob_t* blob = hb_blob_create_from_file_or_fail(font_path);
-#elif HB_VERSION_ATLEAST(1, 7, 7)
-  hb_blob_t* blob = hb_blob_create_from_file(font_path);
 #else
-  hb_blob_t* blob = ts_hb_blob_create_from_file(font_path);
+  hb_blob_t* blob = hb_blob_create_from_file(font_path);
 #endif
   if (!blob || blob == hb_blob_get_empty()) {
     cpp11::stop("Failed to load font file: %s", font_path);
@@ -51,6 +26,20 @@ static hb_font_t* load_math_font(const char* font_path, int index, double size, 
 
   hb_face_t* face = hb_face_create(blob, index);
   hb_blob_destroy(blob);
+#else
+  // hb_blob_create_from_file was only added in HarfBuzz 1.7.7 (e.g. RHEL/Rocky
+  // Linux 8 ship 1.7.5). Fall back to the FreeType face from the systemfonts
+  // cache; hb_ft_face_create_referenced reads tables (including MATH) through
+  // FT_Load_Sfnt_Table
+  int error = 0;
+  FT_Face ft_face = get_cached_face(font_path, index, size, res, &error);
+  if (error != 0 || ft_face == NULL) {
+    cpp11::stop("Failed to load font file: %s", font_path);
+  }
+  // hb_ft_face_create_referenced takes its own reference
+  hb_face_t* face = hb_ft_face_create_referenced(ft_face);
+  FT_Done_Face(ft_face);
+#endif
 
   if (face == hb_face_get_empty()) {
     cpp11::stop("Failed to create font face: %s", font_path);
